@@ -1,0 +1,20 @@
+# Python bytecode and local test/tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments and editor files
+.venv/
+venv/
+.idea/
+.vscode/
+*~
+.DS_Store
+
+# Locally generated or machine-specific artifacts
+*.zip
+ydotool-msswitch.conf
