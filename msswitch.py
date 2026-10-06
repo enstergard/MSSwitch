@@ -143,37 +143,6 @@ def backend_commands(session_type: str) -> tuple[list[str], list[str], list[str]
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
 
 
-def replacement_command(session_type: str, character_count: int) -> list[str]:
-    """Collapse a selection, erase it by length, then paste corrected text."""
-    if session_type == "wayland":
-        backspaces = [key for _ in range(character_count) for key in ("14:1", "14:0")]
-        return [
-            "ydotool",
-            "key",
-            "--key-delay",
-            "15",
-            "106:1",
-            "106:0",
-            *backspaces,
-            "29:1",
-            "47:1",
-            "47:0",
-            "29:0",
-        ]
-    if session_type == "x11":
-        return [
-            "xdotool",
-            "key",
-            "--clearmodifiers",
-            "--delay",
-            "15",
-            "Right",
-            *("BackSpace" for _ in range(character_count)),
-            "ctrl+v",
-        ]
-    raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
-
-
 def capture_limited(command: list[str], limit: int, timeout: float = 3) -> tuple[int, bytes]:
     """Read a clipboard command without loading unbounded data into memory."""
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -296,8 +265,6 @@ def run() -> int:
         corrected = convert(original)
         if corrected == original:
             return 0
-
-        paste = replacement_command(session_type, len(original))
 
         backup = backup_clipboard(session_type)
 

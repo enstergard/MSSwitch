@@ -13,7 +13,6 @@ from msswitch import (
     convert,
     detect_direction,
     preferred_type,
-    replacement_command,
     restore_clipboard,
     run,
 )
@@ -70,15 +69,6 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(read, ["xclip", "-selection", "primary", "-out"])
         self.assertEqual(write[:3], ["xclip", "-selection", "clipboard"])
         self.assertEqual(paste, ["xdotool", "key", "--clearmodifiers", "ctrl+v"])
-
-    def test_wayland_replacement(self):
-        command = replacement_command("wayland", 2)
-        self.assertEqual(command[4:10], ["106:1", "106:0", "14:1", "14:0", "14:1", "14:0"])
-        self.assertEqual(command[-4:], ["29:1", "47:1", "47:0", "29:0"])
-
-    def test_x11_replacement(self):
-        command = replacement_command("x11", 2)
-        self.assertEqual(command[-4:], ["Right", "BackSpace", "BackSpace", "ctrl+v"])
 
     def test_clipboard_type_preference(self):
         self.assertEqual(
