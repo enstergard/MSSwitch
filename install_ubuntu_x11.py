@@ -44,9 +44,13 @@ def main() -> int:
     }
     missing = [package for command, package in packages.items() if not shutil.which(command)]
     try:
-        import gi  # noqa: F401
-    except ImportError:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi  # noqa: F401
+    except (ImportError, ValueError):
         missing.append("python3-gi")
+        missing.append("gir1.2-atspi-2.0")
     if missing:
         subprocess.run(["sudo", "apt-get", "update"], check=True)
         subprocess.run(["sudo", "apt-get", "install", "-y", *missing], check=True)

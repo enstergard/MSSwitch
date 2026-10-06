@@ -15,6 +15,7 @@ from msswitch import (
     preferred_type,
     restore_clipboard,
     run,
+    terminal_replace_command,
 )
 
 
@@ -37,9 +38,12 @@ class ConversionTests(unittest.TestCase):
     def test_unmapped_characters(self):
         self.assertEqual(convert("123 😊"), "123 😊")
 
-    def test_mixed_text_is_unchanged(self):
-        self.assertIsNone(detect_direction("Привет hello"))
-        self.assertEqual(convert("Привет hello"), "Привет hello")
+    def test_mixed_text_is_converted_both_ways(self):
+        self.assertEqual(detect_direction("Привет hello"), "mixed")
+        self.assertEqual(convert("Привет hello"), "Ghbdtn руддщ")
+
+    def test_mixed_text_keeps_ambiguous_punctuation(self):
+        self.assertEqual(convert("руддщ, мир! h"), "hello, vbh! р")
 
     def test_wayland_backend(self):
         read, write, paste = backend_commands("wayland")
@@ -52,6 +56,33 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(read, ["xclip", "-selection", "primary", "-out"])
         self.assertEqual(write[:3], ["xclip", "-selection", "clipboard"])
         self.assertEqual(paste, ["xdotool", "key", "--clearmodifiers", "ctrl+v"])
+
+    def test_wayland_terminal_replacement(self):
+        command = terminal_replace_command("wayland", 2)
+        self.assertEqual(command[:4], ["ydotool", "key", "--key-delay", "15"])
+        self.assertEqual(command[4:8], ["14:1", "14:0", "14:1", "14:0"])
+        self.assertEqual(command[-6:], ["29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
+
+    def test_x11_terminal_replacement(self):
+        command = terminal_replace_command("x11", 2)
+        self.assertEqual(command[-3:], ["BackSpace", "BackSpace", "ctrl+shift+v"])
+
+    def test_unsafe_terminal_selection_is_not_changed(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            with (
+                patch.dict(
+                    os.environ,
+                    {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime},
+                ),
+                patch("msswitch.capture_limited", return_value=(0, b"Ghbdtn")) as capture,
+                patch("msswitch.terminal_delete_count", return_value=0),
+                patch("msswitch.notify") as notification,
+                patch("msswitch.subprocess.run") as command,
+            ):
+                self.assertEqual(run(), 1)
+                capture.assert_called_once()
+                command.assert_not_called()
+                notification.assert_called_once()
 
     def test_clipboard_type_preference(self):
         self.assertEqual(
@@ -80,6 +111,7 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
+                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [
@@ -99,6 +131,7 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
+                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [
@@ -117,6 +150,7 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
+                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [

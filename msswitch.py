@@ -9,6 +9,7 @@ import select
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -18,9 +19,36 @@ EN_SHIFT = '~QWERTYUIOP{}ASDFGHJKL:"ZXCVBNM<>?'
 RU_SHIFT = 'ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,'
 EN_TO_RU = str.maketrans(EN + EN_SHIFT, RU + RU_SHIFT)
 RU_TO_EN = str.maketrans(RU + RU_SHIFT, EN + EN_SHIFT)
+MIXED_LAYOUT = {
+    **{
+        ord(source): target
+        for source, target in zip(EN + EN_SHIFT, RU + RU_SHIFT)
+        if source.isalpha()
+    },
+    **{
+        ord(source): target
+        for source, target in zip(RU + RU_SHIFT, EN + EN_SHIFT)
+        if source.isalpha()
+    },
+}
 MAX_SELECTION_BYTES = 64 * 1024
 MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024
+MAX_TERMINAL_CHARACTERS = 4096
 SOCKET = "/run/msswitch-ydotool.sock"
+TERMINAL_APP_MARKERS = (
+    "alacritty",
+    "console",
+    "foot",
+    "gnome-terminal",
+    "jetbrains",
+    "kitty",
+    "konsole",
+    "phpstorm",
+    "ptyxis",
+    "terminal",
+    "tilix",
+    "wezterm",
+)
 
 
 @dataclass(frozen=True)
@@ -34,13 +62,15 @@ class DataTooLarge(Exception):
 
 
 def detect_direction(text: str) -> str | None:
-    """Choose direction only if the selected text uses one alphabet."""
+    """Describe which supported alphabets occur in the selected text."""
     latin = sum("a" <= c.lower() <= "z" for c in text)
     cyrillic = sum("а" <= c.lower() <= "я" or c.lower() == "ё" for c in text)
     if latin and not cyrillic:
         return "en_to_ru"
     if cyrillic and not latin:
         return "ru_to_en"
+    if latin and cyrillic:
+        return "mixed"
     return None
 
 
@@ -51,6 +81,10 @@ def convert(text: str) -> str:
         return text.translate(EN_TO_RU)
     if direction == "ru_to_en":
         return text.translate(RU_TO_EN)
+    if direction == "mixed":
+        # Punctuation is ambiguous in a mixed string, so only letters are
+        # swapped. Pure EN or RU text keeps the original full-layout behavior.
+        return text.translate(MIXED_LAYOUT)
     return text
 
 
@@ -79,6 +113,96 @@ def backend_commands(session_type: str) -> tuple[list[str], list[str], list[str]
             ["xdotool", "key", "--clearmodifiers", "ctrl+v"],
         )
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
+
+
+def terminal_replace_command(session_type: str, character_count: int) -> list[str]:
+    """Delete text before the terminal cursor and paste in one input command."""
+    if session_type == "wayland":
+        backspaces = [key for _ in range(character_count) for key in ("14:1", "14:0")]
+        return [
+            "ydotool",
+            "key",
+            "--key-delay",
+            "15",
+            *backspaces,
+            "29:1",
+            "42:1",
+            "47:1",
+            "47:0",
+            "42:0",
+            "29:0",
+        ]
+    if session_type == "x11":
+        return [
+            "xdotool",
+            "key",
+            "--clearmodifiers",
+            "--delay",
+            "15",
+            *("BackSpace" for _ in range(character_count)),
+            "ctrl+shift+v",
+        ]
+    raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
+
+
+def terminal_delete_count(original: str) -> int | None:
+    """Return characters safe to erase, 0 for unsafe terminal, None otherwise."""
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except (ImportError, ValueError):
+        return None
+
+    def focused_terminal(accessible):
+        try:
+            if accessible.get_role() == Atspi.Role.TERMINAL:
+                states = accessible.get_state_set()
+                if states.contains(Atspi.StateType.FOCUSED):
+                    return accessible
+            for index in range(accessible.get_child_count()):
+                found = focused_terminal(accessible.get_child_at_index(index))
+                if found is not None:
+                    return found
+        except Exception:
+            return None
+        return None
+
+    try:
+        desktop = Atspi.get_desktop(0)
+        for index in range(desktop.get_child_count()):
+            application = desktop.get_child_at_index(index)
+            name = (application.get_name() or "").casefold()
+            if not any(marker in name for marker in TERMINAL_APP_MARKERS):
+                continue
+            terminal = focused_terminal(application)
+            if terminal is None:
+                continue
+            complex_character = any(
+                unicodedata.combining(character)
+                or character == "\u200d"
+                or "\ufe00" <= character <= "\ufe0f"
+                for character in original
+            )
+            if (
+                "\n" in original
+                or len(original) > MAX_TERMINAL_CHARACTERS
+                or complex_character
+            ):
+                return 0
+            caret = Atspi.Text.get_caret_offset(terminal)
+            for selection_index in range(Atspi.Text.get_n_selections(terminal)):
+                selected = Atspi.Text.get_selection(terminal, selection_index)
+                selected_text = Atspi.Text.get_text(
+                    terminal, selected.start_offset, selected.end_offset
+                )
+                if selected.end_offset == caret and selected_text == original:
+                    return len(original)
+            return 0
+    except Exception:
+        return None
+    return None
 
 
 def capture_limited(command: list[str], limit: int, timeout: float = 3) -> tuple[int, bytes]:
@@ -197,12 +321,19 @@ def run() -> int:
             return 1
 
         if detect_direction(original) is None:
-            notify("Выделите текст с буквами только одного языка: английского или русского.")
+            notify("В выделении нет английских или русских букв.")
             return 1
 
         corrected = convert(original)
         if corrected == original:
             return 0
+
+        terminal_characters = terminal_delete_count(original)
+        if terminal_characters == 0:
+            notify("В терминале выделите введённый текст непосредственно перед курсором.")
+            return 1
+        if terminal_characters is not None:
+            paste = terminal_replace_command(session_type, terminal_characters)
 
         backup = backup_clipboard(session_type)
 
