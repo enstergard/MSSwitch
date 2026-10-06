@@ -13,10 +13,9 @@ from msswitch import (
     convert,
     detect_direction,
     preferred_type,
+    replacement_command,
     restore_clipboard,
     run,
-    terminal_cursor_matches,
-    terminal_replace_command,
 )
 
 
@@ -72,58 +71,14 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(write[:3], ["xclip", "-selection", "clipboard"])
         self.assertEqual(paste, ["xdotool", "key", "--clearmodifiers", "ctrl+v"])
 
-    def test_wayland_terminal_replacement(self):
-        command = terminal_replace_command("wayland", 2)
-        self.assertEqual(command[:4], ["ydotool", "key", "--key-delay", "15"])
-        self.assertEqual(command[4:8], ["14:1", "14:0", "14:1", "14:0"])
-        self.assertEqual(command[-6:], ["29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
+    def test_wayland_replacement(self):
+        command = replacement_command("wayland", 2)
+        self.assertEqual(command[4:10], ["106:1", "106:0", "14:1", "14:0", "14:1", "14:0"])
+        self.assertEqual(command[-4:], ["29:1", "47:1", "47:0", "29:0"])
 
-    def test_x11_terminal_replacement(self):
-        command = terminal_replace_command("x11", 2)
-        self.assertEqual(command[-3:], ["BackSpace", "BackSpace", "ctrl+shift+v"])
-
-    def test_collapsed_terminal_selection_marks_real_cursor(self):
-        terminal_text = "user@host:~$ рещз\n"
-        character_count = len(terminal_text)
-        selection_anchor = terminal_text.index("рещз")
-        real_cursor = character_count - 1
-        self.assertTrue(
-            terminal_cursor_matches(
-                "рещз",
-                character_count,
-                {selection_anchor, real_cursor},
-                lambda start, end: terminal_text[start:end],
-            )
-        )
-
-    def test_terminal_scrollback_selection_is_rejected(self):
-        terminal_text = "old рещз\nuser@host:~$ current\n"
-        scrollback_end = terminal_text.index("рещз") + len("рещз")
-        self.assertFalse(
-            terminal_cursor_matches(
-                "рещз",
-                len(terminal_text),
-                {scrollback_end},
-                lambda start, end: terminal_text[start:end],
-            )
-        )
-
-    def test_unsafe_terminal_selection_is_not_changed(self):
-        with tempfile.TemporaryDirectory() as runtime:
-            with (
-                patch.dict(
-                    os.environ,
-                    {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime},
-                ),
-                patch("msswitch.capture_limited", return_value=(0, b"Ghbdtn")) as capture,
-                patch("msswitch.terminal_delete_count", return_value=0),
-                patch("msswitch.notify") as notification,
-                patch("msswitch.subprocess.run") as command,
-            ):
-                self.assertEqual(run(), 1)
-                capture.assert_called_once()
-                command.assert_not_called()
-                notification.assert_called_once()
+    def test_x11_replacement(self):
+        command = replacement_command("x11", 2)
+        self.assertEqual(command[-4:], ["Right", "BackSpace", "BackSpace", "ctrl+v"])
 
     def test_clipboard_type_preference(self):
         self.assertEqual(
@@ -152,7 +107,6 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
-                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [
@@ -172,7 +126,6 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
-                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [
@@ -191,7 +144,6 @@ class ConversionTests(unittest.TestCase):
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
-                patch("msswitch.terminal_delete_count", return_value=None),
                 patch("msswitch.time.sleep"),
             ):
                 capture.side_effect = [

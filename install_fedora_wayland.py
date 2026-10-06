@@ -47,13 +47,9 @@ def main() -> int:
     if not shutil.which("notify-send"):
         missing.append("libnotify")
     try:
-        import gi
-
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi  # noqa: F401
-    except (ImportError, ValueError):
+        import gi  # noqa: F401
+    except ImportError:
         missing.append("python3-gobject")
-        missing.append("at-spi2-core")
     if missing:
         subprocess.run(
             ["sudo", "dnf", "install", "-y", "--repo=fedora", "--repo=updates", *missing],

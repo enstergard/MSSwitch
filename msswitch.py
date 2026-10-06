@@ -9,8 +9,6 @@ import select
 import subprocess
 import sys
 import time
-import unicodedata
-from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -30,22 +28,7 @@ RU_TO_EN = str.maketrans(
 )
 MAX_SELECTION_BYTES = 64 * 1024
 MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024
-MAX_TERMINAL_CHARACTERS = 4096
 SOCKET = "/run/msswitch-ydotool.sock"
-TERMINAL_APP_MARKERS = (
-    "alacritty",
-    "console",
-    "foot",
-    "gnome-terminal",
-    "jetbrains",
-    "kitty",
-    "konsole",
-    "phpstorm",
-    "ptyxis",
-    "terminal",
-    "tilix",
-    "wezterm",
-)
 
 
 @dataclass(frozen=True)
@@ -160,8 +143,8 @@ def backend_commands(session_type: str) -> tuple[list[str], list[str], list[str]
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
 
 
-def terminal_replace_command(session_type: str, character_count: int) -> list[str]:
-    """Delete text before the terminal cursor and paste in one input command."""
+def replacement_command(session_type: str, character_count: int) -> list[str]:
+    """Collapse a selection, erase it by length, then paste corrected text."""
     if session_type == "wayland":
         backspaces = [key for _ in range(character_count) for key in ("14:1", "14:0")]
         return [
@@ -169,12 +152,12 @@ def terminal_replace_command(session_type: str, character_count: int) -> list[st
             "key",
             "--key-delay",
             "15",
+            "106:1",
+            "106:0",
             *backspaces,
             "29:1",
-            "42:1",
             "47:1",
             "47:0",
-            "42:0",
             "29:0",
         ]
     if session_type == "x11":
@@ -184,95 +167,11 @@ def terminal_replace_command(session_type: str, character_count: int) -> list[st
             "--clearmodifiers",
             "--delay",
             "15",
+            "Right",
             *("BackSpace" for _ in range(character_count)),
-            "ctrl+shift+v",
+            "ctrl+v",
         ]
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
-
-
-def terminal_cursor_matches(
-    original: str,
-    character_count: int,
-    cursor_offsets: set[int],
-    read_text: Callable[[int, int], str],
-) -> bool:
-    """Check that original ends at the live terminal line, not in scrollback."""
-    live_line_ends = {character_count, max(0, character_count - 1)}
-    for cursor in cursor_offsets & live_line_ends:
-        start = cursor - len(original)
-        if start >= 0 and read_text(start, cursor) == original:
-            return True
-    return False
-
-
-def terminal_delete_count(original: str) -> int | None:
-    """Return characters safe to erase, 0 for unsafe terminal, None otherwise."""
-    try:
-        import gi
-
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
-    except (ImportError, ValueError):
-        return None
-
-    def focused_terminal(accessible):
-        try:
-            if accessible.get_role() == Atspi.Role.TERMINAL:
-                states = accessible.get_state_set()
-                if states.contains(Atspi.StateType.FOCUSED):
-                    return accessible
-            for index in range(accessible.get_child_count()):
-                found = focused_terminal(accessible.get_child_at_index(index))
-                if found is not None:
-                    return found
-        except Exception:
-            return None
-        return None
-
-    try:
-        desktop = Atspi.get_desktop(0)
-        for index in range(desktop.get_child_count()):
-            application = desktop.get_child_at_index(index)
-            name = (application.get_name() or "").casefold()
-            if not any(marker in name for marker in TERMINAL_APP_MARKERS):
-                continue
-            terminal = focused_terminal(application)
-            if terminal is None:
-                continue
-            complex_character = any(
-                unicodedata.combining(character)
-                or character == "\u200d"
-                or "\ufe00" <= character <= "\ufe0f"
-                for character in original
-            )
-            if (
-                "\n" in original
-                or len(original) > MAX_TERMINAL_CHARACTERS
-                or complex_character
-            ):
-                return 0
-            character_count = Atspi.Text.get_character_count(terminal)
-            cursor_offsets = {Atspi.Text.get_caret_offset(terminal)}
-            for selection_index in range(Atspi.Text.get_n_selections(terminal)):
-                selected = Atspi.Text.get_selection(terminal, selection_index)
-                cursor_offsets.add(selected.start_offset)
-                cursor_offsets.add(selected.end_offset)
-
-            # VTE may move the reported caret to the selection anchor when the
-            # global shortcut is pressed, while its collapsed selection keeps
-            # the real input cursor. Accept only offsets at the terminal's live
-            # bottom line, never an arbitrary selection in scrollback.
-            if terminal_cursor_matches(
-                original,
-                character_count,
-                cursor_offsets,
-                lambda start, end: Atspi.Text.get_text(terminal, start, end),
-            ):
-                return len(original)
-            return 0
-    except Exception:
-        return None
-    return None
 
 
 def capture_limited(command: list[str], limit: int, timeout: float = 3) -> tuple[int, bytes]:
@@ -398,12 +297,7 @@ def run() -> int:
         if corrected == original:
             return 0
 
-        terminal_characters = terminal_delete_count(original)
-        if terminal_characters == 0:
-            notify("В терминале выделите введённый текст непосредственно перед курсором.")
-            return 1
-        if terminal_characters is not None:
-            paste = terminal_replace_command(session_type, terminal_characters)
+        paste = replacement_command(session_type, len(original))
 
         backup = backup_clipboard(session_type)
 
