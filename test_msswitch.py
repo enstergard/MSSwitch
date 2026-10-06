@@ -35,6 +35,14 @@ class ConversionTests(unittest.TestCase):
     def test_layout_punctuation(self):
         self.assertEqual(convert("[bpym"), "хизнь")
 
+    def test_question_mark_from_english_layout(self):
+        self.assertEqual(convert("ghbdtn&"), "привет?")
+        self.assertEqual(convert("Привет?"), "Ghbdtn&")
+
+    def test_shifted_number_row_symbols(self):
+        self.assertEqual(convert("q@w#e$r^t&"), 'й"ц№у;к:е?')
+        self.assertEqual(convert('й"ц№у;к:е?'), "q@w#e$r^t&")
+
     def test_unmapped_characters(self):
         self.assertEqual(convert("123 😊"), "123 😊")
 
@@ -42,8 +50,14 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(detect_direction("Привет hello"), "mixed")
         self.assertEqual(convert("Привет hello"), "Ghbdtn руддщ")
 
-    def test_mixed_text_keeps_ambiguous_punctuation(self):
-        self.assertEqual(convert("руддщ, мир! h"), "hello, vbh! р")
+    def test_mixed_text_converts_nearby_punctuation(self):
+        self.assertEqual(
+            convert("hello? мир, test&"),
+            "руддщ, vbh? еуые?",
+        )
+
+    def test_mixed_leading_punctuation_uses_following_word(self):
+        self.assertEqual(convert("&hello ?мир"), "?руддщ &vbh")
 
     def test_wayland_backend(self):
         read, write, paste = backend_commands("wayland")

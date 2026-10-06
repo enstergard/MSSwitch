@@ -17,20 +17,16 @@ EN = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./"
 RU = "ёйцукенгшщзхъфывапролджэячсмитьбю."
 EN_SHIFT = '~QWERTYUIOP{}ASDFGHJKL:"ZXCVBNM<>?'
 RU_SHIFT = 'ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,'
-EN_TO_RU = str.maketrans(EN + EN_SHIFT, RU + RU_SHIFT)
-RU_TO_EN = str.maketrans(RU + RU_SHIFT, EN + EN_SHIFT)
-MIXED_LAYOUT = {
-    **{
-        ord(source): target
-        for source, target in zip(EN + EN_SHIFT, RU + RU_SHIFT)
-        if source.isalpha()
-    },
-    **{
-        ord(source): target
-        for source, target in zip(RU + RU_SHIFT, EN + EN_SHIFT)
-        if source.isalpha()
-    },
-}
+EN_EXTRA_SHIFT = "@#$^&"
+RU_EXTRA_SHIFT = '"№;:?'
+EN_TO_RU = str.maketrans(
+    EN + EN_SHIFT + EN_EXTRA_SHIFT,
+    RU + RU_SHIFT + RU_EXTRA_SHIFT,
+)
+RU_TO_EN = str.maketrans(
+    RU + RU_SHIFT + RU_EXTRA_SHIFT,
+    EN + EN_SHIFT + EN_EXTRA_SHIFT,
+)
 MAX_SELECTION_BYTES = 64 * 1024
 MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024
 MAX_TERMINAL_CHARACTERS = 4096
@@ -74,6 +70,56 @@ def detect_direction(text: str) -> str | None:
     return None
 
 
+def character_direction(character: str) -> str | None:
+    lowered = character.lower()
+    if "a" <= lowered <= "z":
+        return "en_to_ru"
+    if "а" <= lowered <= "я" or lowered == "ё":
+        return "ru_to_en"
+    return None
+
+
+def nearest_direction(text: str, position: int) -> str | None:
+    """Find the script of the closest letter without crossing whitespace."""
+    left_open = True
+    right_open = True
+    for distance in range(1, len(text)):
+        if left_open:
+            left = position - distance
+            if left < 0 or text[left].isspace():
+                left_open = False
+            else:
+                direction = character_direction(text[left])
+                if direction is not None:
+                    return direction
+        if right_open:
+            right = position + distance
+            if right >= len(text) or text[right].isspace():
+                right_open = False
+            else:
+                direction = character_direction(text[right])
+                if direction is not None:
+                    return direction
+        if not left_open and not right_open:
+            break
+    return None
+
+
+def convert_mixed(text: str) -> str:
+    converted: list[str] = []
+    for position, character in enumerate(text):
+        direction = character_direction(character)
+        if direction is None and not character.isspace():
+            direction = nearest_direction(text, position)
+        if direction == "en_to_ru":
+            converted.append(character.translate(EN_TO_RU))
+        elif direction == "ru_to_en":
+            converted.append(character.translate(RU_TO_EN))
+        else:
+            converted.append(character)
+    return "".join(converted)
+
+
 def convert(text: str) -> str:
     """Convert between EN/RU key positions, preserving unmapped characters."""
     direction = detect_direction(text)
@@ -82,9 +128,7 @@ def convert(text: str) -> str:
     if direction == "ru_to_en":
         return text.translate(RU_TO_EN)
     if direction == "mixed":
-        # Punctuation is ambiguous in a mixed string, so only letters are
-        # swapped. Pure EN or RU text keeps the original full-layout behavior.
-        return text.translate(MIXED_LAYOUT)
+        return convert_mixed(text)
     return text
 
 
