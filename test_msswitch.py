@@ -15,6 +15,7 @@ from msswitch import (
     preferred_type,
     restore_clipboard,
     run,
+    terminal_cursor_matches,
     terminal_replace_command,
 )
 
@@ -80,6 +81,32 @@ class ConversionTests(unittest.TestCase):
     def test_x11_terminal_replacement(self):
         command = terminal_replace_command("x11", 2)
         self.assertEqual(command[-3:], ["BackSpace", "BackSpace", "ctrl+shift+v"])
+
+    def test_collapsed_terminal_selection_marks_real_cursor(self):
+        terminal_text = "user@host:~$ рещз\n"
+        character_count = len(terminal_text)
+        selection_anchor = terminal_text.index("рещз")
+        real_cursor = character_count - 1
+        self.assertTrue(
+            terminal_cursor_matches(
+                "рещз",
+                character_count,
+                {selection_anchor, real_cursor},
+                lambda start, end: terminal_text[start:end],
+            )
+        )
+
+    def test_terminal_scrollback_selection_is_rejected(self):
+        terminal_text = "old рещз\nuser@host:~$ current\n"
+        scrollback_end = terminal_text.index("рещз") + len("рещз")
+        self.assertFalse(
+            terminal_cursor_matches(
+                "рещз",
+                len(terminal_text),
+                {scrollback_end},
+                lambda start, end: terminal_text[start:end],
+            )
+        )
 
     def test_unsafe_terminal_selection_is_not_changed(self):
         with tempfile.TemporaryDirectory() as runtime:

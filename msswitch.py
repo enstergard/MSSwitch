@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -189,6 +190,21 @@ def terminal_replace_command(session_type: str, character_count: int) -> list[st
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
 
 
+def terminal_cursor_matches(
+    original: str,
+    character_count: int,
+    cursor_offsets: set[int],
+    read_text: Callable[[int, int], str],
+) -> bool:
+    """Check that original ends at the live terminal line, not in scrollback."""
+    live_line_ends = {character_count, max(0, character_count - 1)}
+    for cursor in cursor_offsets & live_line_ends:
+        start = cursor - len(original)
+        if start >= 0 and read_text(start, cursor) == original:
+            return True
+    return False
+
+
 def terminal_delete_count(original: str) -> int | None:
     """Return characters safe to erase, 0 for unsafe terminal, None otherwise."""
     try:
@@ -235,14 +251,24 @@ def terminal_delete_count(original: str) -> int | None:
                 or complex_character
             ):
                 return 0
-            caret = Atspi.Text.get_caret_offset(terminal)
+            character_count = Atspi.Text.get_character_count(terminal)
+            cursor_offsets = {Atspi.Text.get_caret_offset(terminal)}
             for selection_index in range(Atspi.Text.get_n_selections(terminal)):
                 selected = Atspi.Text.get_selection(terminal, selection_index)
-                selected_text = Atspi.Text.get_text(
-                    terminal, selected.start_offset, selected.end_offset
-                )
-                if selected.end_offset == caret and selected_text == original:
-                    return len(original)
+                cursor_offsets.add(selected.start_offset)
+                cursor_offsets.add(selected.end_offset)
+
+            # VTE may move the reported caret to the selection anchor when the
+            # global shortcut is pressed, while its collapsed selection keeps
+            # the real input cursor. Accept only offsets at the terminal's live
+            # bottom line, never an arbitrary selection in scrollback.
+            if terminal_cursor_matches(
+                original,
+                character_count,
+                cursor_offsets,
+                lambda start, end: Atspi.Text.get_text(terminal, start, end),
+            ):
+                return len(original)
             return 0
     except Exception:
         return None
