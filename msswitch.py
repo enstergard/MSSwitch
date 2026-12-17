@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import select
 import subprocess
 import sys
@@ -28,6 +29,28 @@ RU_TO_EN = str.maketrans(
 )
 MAX_SELECTION_BYTES = 64 * 1024
 MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024
+MAX_TERMINAL_CHARACTERS = 512
+SYNTHETIC_COPY_SETTLE_SECONDS = 0.2
+ERASE_SECONDS_PER_CHARACTER = 0.03
+TERMINAL_WINDOW_CLASSES = frozenset(
+    {
+        "alacritty",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "konsole",
+        "org.kde.konsole",
+        "org.wezfurlong.wezterm",
+        "ptyxis",
+        "org.gnome.ptyxis",
+        "tilix",
+        "wezterm",
+        "xfce4-terminal",
+        "terminator",
+        "kitty",
+        "xterm",
+        "foot",
+    }
+)
 SOCKET = "/run/msswitch-ydotool.sock"
 
 
@@ -143,6 +166,63 @@ def backend_commands(session_type: str) -> tuple[list[str], list[str], list[str]
     raise ValueError(f"Неподдерживаемая графическая сессия: {session_type or 'не определена'}")
 
 
+def copy_selection_command(is_terminal: bool) -> list[str]:
+    """Copy the active selection with the copy key the focused app expects."""
+    key = "ctrl+shift+c" if is_terminal else "ctrl+c"
+    return ["xdotool", "key", "--clearmodifiers", key]
+
+
+def paste_command(is_terminal: bool) -> list[str]:
+    """Paste with the paste key the focused app expects."""
+    key = "ctrl+shift+v" if is_terminal else "ctrl+v"
+    return ["xdotool", "key", "--clearmodifiers", key]
+
+
+def erase_command(character_count: int) -> list[str]:
+    """Erase typed text in a terminal with BackSpace presses before pasting."""
+    return [
+        "xdotool",
+        "key",
+        "--clearmodifiers",
+        "--repeat",
+        str(character_count),
+        "--delay",
+        "15",
+        "BackSpace",
+    ]
+
+
+def is_terminal_context() -> bool:
+    """Recognize the focused window as a terminal emulator by its X11 class."""
+    try:
+        active = subprocess.run(
+            ["xdotool", "getactivewindow"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        if active.returncode != 0:
+            return False
+        window_id = active.stdout.decode("ascii", "replace").strip()
+        result = subprocess.run(
+            ["xprop", "-notype", "-id", window_id, "WM_CLASS"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
+        return False
+    quoted = re.findall(r'"([^"]*)"', result.stdout.decode("utf-8", "replace"))
+    if not quoted:
+        return False
+    window_class = quoted[-1].strip().lower()
+    return window_class in TERMINAL_WINDOW_CLASSES
+
+
 def capture_limited(command: list[str], limit: int, timeout: float = 3) -> tuple[int, bytes]:
     """Read a clipboard command without loading unbounded data into memory."""
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -232,6 +312,16 @@ def restore_clipboard(session_type: str, backup: ClipboardBackup) -> bool:
     return restored.returncode == 0
 
 
+def restore_or_notify(session_type: str, backup: ClipboardBackup) -> None:
+    """Restore the previous clipboard and report when the restore fails."""
+    try:
+        restored = restore_clipboard(session_type, backup)
+    except (OSError, subprocess.TimeoutExpired):
+        restored = False
+    if not restored:
+        notify("Не удалось восстановить прежний буфер обмена.")
+
+
 def run() -> int:
     session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
     try:
@@ -239,6 +329,12 @@ def run() -> int:
     except ValueError as exc:
         notify(str(exc))
         return 1
+
+    is_terminal = False
+    pre_copy_backup: ClipboardBackup | None = None
+    if session_type == "x11":
+        is_terminal = is_terminal_context()
+        paste = paste_command(is_terminal)
 
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     lock_path = os.path.join(runtime, "msswitch.lock")
@@ -249,24 +345,65 @@ def run() -> int:
             return 0
 
         selection_code, selection_data = capture_limited(read_selection, MAX_SELECTION_BYTES)
-        if selection_code != 0 or not selection_data:
+        original = None
+        if selection_code == 0 and selection_data:
+            try:
+                original = selection_data.decode("utf-8")
+            except UnicodeDecodeError:
+                notify("Выделение не является текстом UTF-8.")
+                return 1
+            if detect_direction(original) is None:
+                original = None
+
+        if original is None and session_type == "x11":
+            pre_copy_backup = backup_clipboard(session_type)
+            subprocess.run(
+                copy_selection_command(is_terminal),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            time.sleep(SYNTHETIC_COPY_SETTLE_SECONDS)
+            fresh_backup = backup_clipboard(session_type)
+            if (
+                fresh_backup.mime_type == pre_copy_backup.mime_type
+                and fresh_backup.data == pre_copy_backup.data
+            ):
+                notify("Выделите текст мышью и повторите.")
+                return 1
+            try:
+                original = fresh_backup.data.decode("utf-8")
+            except UnicodeDecodeError:
+                original = ""
+            if original == "" or detect_direction(original) is None:
+                notify("В выделении нет английских или русских букв.")
+                restore_or_notify(session_type, pre_copy_backup)
+                return 1
+
+        if original is None:
             notify("Выделите текст мышью и повторите.")
             return 1
-        try:
-            original = selection_data.decode("utf-8")
-        except UnicodeDecodeError:
-            notify("Выделение не является текстом UTF-8.")
-            return 1
 
-        if detect_direction(original) is None:
-            notify("В выделении нет английских или русских букв.")
-            return 1
+        if is_terminal:
+            original = original.rstrip("\r\n")
+            if (
+                not original
+                or any(character in original for character in "\n\r\t")
+                or len(original) > MAX_TERMINAL_CHARACTERS
+            ):
+                notify("В терминале исправляйте введённый текст непосредственно перед курсором.")
+                if pre_copy_backup is not None:
+                    restore_or_notify(session_type, pre_copy_backup)
+                return 1
 
         corrected = convert(original)
         if corrected == original:
+            if pre_copy_backup is not None:
+                restore_or_notify(session_type, pre_copy_backup)
             return 0
 
-        backup = backup_clipboard(session_type)
+        backup = pre_copy_backup if pre_copy_backup is not None else backup_clipboard(session_type)
 
         copied = subprocess.run(
             write_clipboard,
@@ -279,6 +416,17 @@ def run() -> int:
         if copied.returncode != 0:
             notify("Не удалось записать исправленный текст в буфер обмена.")
             return 1
+
+        if is_terminal:
+            erased = subprocess.run(
+                erase_command(len(original)),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0 + len(original) * ERASE_SECONDS_PER_CHARACTER,
+                check=False,
+            )
+            if erased.returncode != 0:
+                notify("Не удалось стереть исходный текст.")
 
         try:
             # Let the clipboard owner become visible before pasting.
@@ -306,12 +454,7 @@ def run() -> int:
                 still_ours = False
                 notify("Не удалось проверить буфер обмена после вставки.")
             if still_ours:
-                try:
-                    restored = restore_clipboard(session_type, backup)
-                except (OSError, subprocess.TimeoutExpired):
-                    restored = False
-                if not restored:
-                    notify("Не удалось восстановить прежний буфер обмена.")
+                restore_or_notify(session_type, backup)
 
 
 if __name__ == "__main__":
