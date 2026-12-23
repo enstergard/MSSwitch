@@ -13,9 +13,7 @@ from msswitch import (
     convert,
     copy_selection_command,
     detect_direction,
-    erase_command,
     is_terminal_context,
-    paste_command,
     preferred_type,
     restore_clipboard,
     run,
@@ -160,12 +158,6 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(
             copy_selection_command(True), ["xdotool", "key", "--clearmodifiers", "ctrl+shift+c"]
         )
-        self.assertEqual(paste_command(False)[3], "ctrl+v")
-        self.assertEqual(paste_command(True)[3], "ctrl+shift+v")
-        self.assertEqual(
-            erase_command(2),
-            ["xdotool", "key", "--clearmodifiers", "--repeat", "2", "--delay", "15", "BackSpace"],
-        )
 
     def test_terminal_context_by_window_class(self):
         active = subprocess.CompletedProcess([], 0, stdout=b"77622880\n")
@@ -180,41 +172,111 @@ class ConversionTests(unittest.TestCase):
         with patch("msswitch.subprocess.run", side_effect=FileNotFoundError):
             self.assertFalse(is_terminal_context())
 
-    def test_x11_terminal_erases_and_shift_pastes(self):
+    def test_x11_terminal_only_copies_correction(self):
         with tempfile.TemporaryDirectory() as runtime:
             with (
                 patch.dict(os.environ, {"XDG_SESSION_TYPE": "x11", "XDG_RUNTIME_DIR": runtime}),
                 patch("msswitch.is_terminal_context", return_value=True),
                 patch("msswitch.capture_limited") as capture,
                 patch("msswitch.subprocess.run") as command,
-                patch("msswitch.time.sleep"),
+                patch("msswitch.notify") as message,
             ):
                 capture.side_effect = [
-                    (0, "Ghbdtn".encode()),
+                    (0, b"Ghbdtn\r\n"),
                     (0, b"TARGETS\nUTF8_STRING\n"),
                     (0, b"previous text"),
-                    (0, "Привет".encode()),
                 ]
                 command.return_value = subprocess.CompletedProcess([], 0)
                 self.assertEqual(run(), 0)
-                self.assertEqual(command.call_count, 4)
-                write_call, erase_call, paste_call, restore_call = command.call_args_list
-                self.assertEqual(write_call.args[0][0], "xclip")
-                self.assertEqual(
-                    erase_call.args[0],
-                    [
-                        "xdotool",
-                        "key",
-                        "--clearmodifiers",
-                        "--repeat",
-                        "6",
-                        "--delay",
-                        "15",
-                        "BackSpace",
-                    ],
-                )
-                self.assertEqual(paste_call.args[0][-1], "ctrl+shift+v")
-                self.assertEqual(restore_call.kwargs["input"], b"previous text")
+                command.assert_called_once()
+                self.assertEqual(command.call_args.args[0], backend_commands("x11")[1])
+                self.assertEqual(command.call_args.kwargs["input"], "Привет".encode())
+                self.assertIn("Ctrl+Shift+V", message.call_args.args[0])
+
+    def test_x11_terminal_fallback_only_sends_copy_key(self):
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            patch.dict(os.environ, XDG_SESSION_TYPE="x11", XDG_RUNTIME_DIR=runtime),
+            patch("msswitch.is_terminal_context", return_value=True),
+            patch("msswitch.capture_limited") as capture,
+            patch("msswitch.subprocess.run") as command,
+            patch("msswitch.time.sleep"),
+            patch("msswitch.notify"),
+        ):
+            capture.side_effect = [
+                (0, b""),
+                (0, b"TARGETS\nUTF8_STRING\n"),
+                (0, b"previous text"),
+                (0, b"TARGETS\nUTF8_STRING\n"),
+                (0, b"Ghbdtn"),
+            ]
+            command.return_value = subprocess.CompletedProcess([], 0)
+            self.assertEqual(run(), 0)
+            copy, write = command.call_args_list
+            self.assertEqual(copy.args[0], copy_selection_command(True))
+            self.assertEqual(write.args[0], backend_commands("x11")[1])
+            self.assertEqual(write.kwargs["input"], "Привет".encode())
+
+    def test_x11_automatic_paste_failure_preserves_clipboard(self):
+        ok = subprocess.CompletedProcess([], 0)
+        failed = subprocess.CompletedProcess([], 1)
+        timeout = subprocess.TimeoutExpired("xdotool", 3)
+        for result, current, restore in (
+            (failed, b"Ghbdtn", True),
+            (timeout, b"Ghbdtn", True),
+            (timeout, b"new", False),
+        ):
+            with (
+                self.subTest(result=result, current=current),
+                tempfile.TemporaryDirectory() as runtime,
+                patch.dict(os.environ, XDG_SESSION_TYPE="x11", XDG_RUNTIME_DIR=runtime),
+                patch("msswitch.is_terminal_context", return_value=False),
+                patch("msswitch.capture_limited") as capture,
+                patch("msswitch.subprocess.run", side_effect=[ok, result, ok]) as command,
+                patch("msswitch.time.sleep"),
+                patch("msswitch.notify"),
+            ):
+                capture.side_effect = [
+                    (0, "Привет".encode()),
+                    (0, b"TARGETS\nUTF8_STRING\n"),
+                    (0, b"previous text"),
+                    (0, current),
+                ]
+                if result is timeout:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        run()
+                else:
+                    self.assertEqual(run(), 1)
+                self.assertEqual(command.call_args_list[1].args[0][-1], "ctrl+v")
+                self.assertEqual(command.call_count, 3 if restore else 2)
+                if restore:
+                    self.assertEqual(command.call_args.kwargs["input"], b"previous text")
+
+    def test_x11_failed_write_restores_synthetic_copy(self):
+        with (
+            tempfile.TemporaryDirectory() as runtime,
+            patch.dict(os.environ, XDG_SESSION_TYPE="x11", XDG_RUNTIME_DIR=runtime),
+            patch("msswitch.is_terminal_context", return_value=False),
+            patch("msswitch.capture_limited") as capture,
+            patch("msswitch.subprocess.run") as command,
+            patch("msswitch.time.sleep"),
+            patch("msswitch.notify"),
+        ):
+            capture.side_effect = [
+                (0, b""),
+                (0, b"TARGETS\nUTF8_STRING\n"),
+                (0, b"previous text"),
+                (0, b"TARGETS\nUTF8_STRING\n"),
+                (0, b"Ghbdtn"),
+                (0, b"Ghbdtn"),
+            ]
+            ok = subprocess.CompletedProcess([], 0)
+            command.side_effect = [ok, subprocess.CompletedProcess([], 1), ok]
+            self.assertEqual(run(), 1)
+            copy, write, restore = command.call_args_list
+            self.assertEqual(copy.args[0], copy_selection_command(False))
+            self.assertEqual(write.kwargs["input"], "Привет".encode())
+            self.assertEqual(restore.kwargs["input"], b"previous text")
 
     def test_x11_terminal_refuses_multiline_selection(self):
         with tempfile.TemporaryDirectory() as runtime:
