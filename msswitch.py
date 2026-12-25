@@ -29,9 +29,10 @@ RU_TO_EN = str.maketrans(
 )
 MAX_SELECTION_BYTES = 64 * 1024
 MAX_CLIPBOARD_BYTES = 8 * 1024 * 1024
+CLIPBOARD_RETRY_SECONDS = 0.05
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_TERMINAL_CHARACTERS = 512
 SYNTHETIC_COPY_SETTLE_SECONDS = 0.2
-ERASE_SECONDS_PER_CHARACTER = 0.03
 TERMINAL_WINDOW_CLASSES = frozenset(
     {
         "alacritty",
@@ -172,26 +173,6 @@ def copy_selection_command(is_terminal: bool) -> list[str]:
     return ["xdotool", "key", "--clearmodifiers", key]
 
 
-def paste_command(is_terminal: bool) -> list[str]:
-    """Paste with the paste key the focused app expects."""
-    key = "ctrl+shift+v" if is_terminal else "ctrl+v"
-    return ["xdotool", "key", "--clearmodifiers", key]
-
-
-def erase_command(character_count: int) -> list[str]:
-    """Erase typed text in a terminal with BackSpace presses before pasting."""
-    return [
-        "xdotool",
-        "key",
-        "--clearmodifiers",
-        "--repeat",
-        str(character_count),
-        "--delay",
-        "15",
-        "BackSpace",
-    ]
-
-
 def is_terminal_context() -> bool:
     """Recognize the focused window as a terminal emulator by its X11 class."""
     try:
@@ -269,31 +250,29 @@ def preferred_type(types: list[str]) -> str | None:
 
 
 def backup_clipboard(session_type: str) -> ClipboardBackup:
-    code, offered = capture_limited(
-        ["xclip", "-selection", "clipboard", "-out", "-t", "TARGETS"], 32 * 1024
-    )
+    read = ["xclip", "-selection", "clipboard", "-out"]
+    targets = [*read, "-t", "TARGETS"]
+    code, offered = capture_limited(targets, 32 * 1024)
     types = offered.decode("utf-8", "replace").splitlines() if code == 0 else []
     if "application/vnd.portal.filetransfer" in types:
         raise OSError("Буфер содержит перенос файлов через портал; исправление отменено")
     mime_type = preferred_type(types)
     if mime_type is None:
-        code, data = capture_limited(
-            ["xclip", "-selection", "clipboard", "-out"], MAX_CLIPBOARD_BYTES
-        )
+        code, data = capture_limited(read, MAX_CLIPBOARD_BYTES)
         return ClipboardBackup("UTF8_STRING", data) if code == 0 else ClipboardBackup(None, b"")
-    code, data = capture_limited(
-        ["xclip", "-selection", "clipboard", "-out", "-t", mime_type],
-        MAX_CLIPBOARD_BYTES,
-    )
-    if code != 0:
-        raise OSError("Не удалось сохранить содержимое буфера обмена")
-    return ClipboardBackup(mime_type, data)
-
-
-def current_clipboard_is_ours(session_type: str, corrected: bytes) -> bool:
-    command = ["xclip", "-selection", "clipboard", "-out"]
-    code, data = capture_limited(command, len(corrected))
-    return code == 0 and data == corrected
+    for attempt in range(2):
+        if attempt:
+            time.sleep(CLIPBOARD_RETRY_SECONDS)
+            code, current = capture_limited(targets, 32 * 1024)
+            if code != 0 or current != offered:
+                raise OSError("Не удалось подтвердить форматы буфера обмена. Повторите исправление.")
+        code, data = capture_limited([*read, "-t", mime_type], MAX_CLIPBOARD_BYTES)
+        if code != 0:
+            continue
+        if mime_type.lower() == "image/png" and not data.startswith(PNG_SIGNATURE):
+            raise OSError("Вместо PNG получены другие данные. Повторите исправление.")
+        return ClipboardBackup(mime_type, data)
+    raise OSError("Не удалось сохранить содержимое буфера обмена")
 
 
 def restore_clipboard(session_type: str, backup: ClipboardBackup) -> bool:
@@ -322,6 +301,19 @@ def restore_or_notify(session_type: str, backup: ClipboardBackup) -> None:
         notify("Не удалось восстановить прежний буфер обмена.")
 
 
+def restore_if_unchanged(session_type: str, backup: ClipboardBackup, expected: tuple[bytes, ...]) -> None:
+    command = ["xclip", "-selection", "clipboard", "-out"]
+    try:
+        code, data = capture_limited(command, max(map(len, expected)))
+    except DataTooLarge:
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        notify("Не удалось проверить буфер обмена.")
+        return
+    if code == 0 and data in expected:
+        restore_or_notify(session_type, backup)
+
+
 def run() -> int:
     session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
     try:
@@ -330,11 +322,9 @@ def run() -> int:
         notify(str(exc))
         return 1
 
-    is_terminal = False
+    is_terminal = session_type == "x11" and is_terminal_context()
     pre_copy_backup: ClipboardBackup | None = None
-    if session_type == "x11":
-        is_terminal = is_terminal_context()
-        paste = paste_command(is_terminal)
+    synthetic_copy: tuple[bytes, ...] = ()
 
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     lock_path = os.path.join(runtime, "msswitch.lock")
@@ -372,6 +362,7 @@ def run() -> int:
             ):
                 notify("Выделите текст мышью и повторите.")
                 return 1
+            synthetic_copy = (fresh_backup.data,)
             try:
                 original = fresh_backup.data.decode("utf-8")
             except UnicodeDecodeError:
@@ -392,7 +383,7 @@ def run() -> int:
                 or any(character in original for character in "\n\r\t")
                 or len(original) > MAX_TERMINAL_CHARACTERS
             ):
-                notify("В терминале исправляйте введённый текст непосредственно перед курсором.")
+                notify(f"Выделите одну строку без табуляции, до {MAX_TERMINAL_CHARACTERS} символов.")
                 if pre_copy_backup is not None:
                     restore_or_notify(session_type, pre_copy_backup)
                 return 1
@@ -405,31 +396,26 @@ def run() -> int:
 
         backup = pre_copy_backup if pre_copy_backup is not None else backup_clipboard(session_type)
 
-        copied = subprocess.run(
-            write_clipboard,
-            input=corrected.encode("utf-8"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-        )
-        if copied.returncode != 0:
-            notify("Не удалось записать исправленный текст в буфер обмена.")
-            return 1
-
-        if is_terminal:
-            erased = subprocess.run(
-                erase_command(len(original)),
+        payload = corrected.encode("utf-8")
+        expected = (payload, *synthetic_copy)
+        try:
+            copied = subprocess.run(
+                write_clipboard,
+                input=payload,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=1.0 + len(original) * ERASE_SECONDS_PER_CHARACTER,
+                timeout=3,
                 check=False,
             )
-            if erased.returncode != 0:
-                notify("Не удалось стереть исходный текст.")
+            if copied.returncode != 0:
+                notify("Не удалось записать исправленный текст в буфер обмена.")
+                return 1
+            if is_terminal:
+                expected = ()
+                notify("Исправленный текст скопирован. Вставьте его вручную через Ctrl+Shift+V.")
+                return 0
 
-        try:
-            # Let the clipboard owner become visible before pasting.
+            expected = (payload,)
             time.sleep(0.12)
             pasted = subprocess.run(
                 paste,
@@ -443,18 +429,9 @@ def run() -> int:
                 notify("Не удалось вставить исправленный текст.")
             return 0 if pasted.returncode == 0 else 1
         finally:
-            # Pasting is asynchronous in some applications. Keep the temporary
-            # offer alive briefly, then restore only if no one copied new data.
-            time.sleep(0.45)
-            try:
-                still_ours = current_clipboard_is_ours(
-                    session_type, corrected.encode("utf-8")
-                )
-            except (DataTooLarge, OSError, subprocess.TimeoutExpired):
-                still_ours = False
-                notify("Не удалось проверить буфер обмена после вставки.")
-            if still_ours:
-                restore_or_notify(session_type, backup)
+            if expected:
+                time.sleep(0.45)
+                restore_if_unchanged(session_type, backup, expected)
 
 
 if __name__ == "__main__":

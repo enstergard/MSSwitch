@@ -40,6 +40,7 @@ def main() -> int:
     packages = {
         "xclip": "xclip",
         "xdotool": "xdotool",
+        "xprop": "x11-utils",
         "notify-send": "libnotify-bin",
     }
     missing = [package for command, package in packages.items() if not shutil.which(command)]
